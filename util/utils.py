@@ -22,13 +22,7 @@ from paddleocr import PaddleOCR
 reader = easyocr.Reader(['en'])
 paddle_ocr = PaddleOCR(
     lang='en',  # other lang also available
-    use_angle_cls=False,
-    use_gpu=False,  # using cuda will conflict with pytorch in the same process
-    show_log=False,
-    max_batch_size=1024,
-    use_dilation=True,  # improves accuracy
-    det_db_score_mode='slow',  # improves accuracy
-    rec_batch_num=1024)
+    use_angle_cls=False)
 import time
 import base64
 
@@ -62,10 +56,17 @@ def get_caption_model_processor(model_name, model_name_or_path="Salesforce/blip2
         from transformers import AutoProcessor, AutoModelForCausalLM 
         processor = AutoProcessor.from_pretrained("microsoft/Florence-2-base", trust_remote_code=True)
         if device == 'cpu':
-            model = AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float32, trust_remote_code=True)
+            model = AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float32, trust_remote_code=True, attn_implementation="eager")
         else:
-            model = AutoModelForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float16, trust_remote_code=True).to(device)
-    return {'model': model.to(device), 'processor': processor}
+            # Use flash attention for optimal performance on GPU with 24GB VRAM
+            model = AutoModelForCausalLM.from_pretrained(
+                model_name_or_path, 
+                torch_dtype=torch.float16, 
+                trust_remote_code=True, 
+                attn_implementation="flash_attention_2",  # Use Flash Attention for speed
+                device_map=device  # Ensure model loads directly on GPU
+            )
+    return {'model': model, 'processor': processor}
 
 
 def get_yolo_model(model_path):
@@ -514,9 +515,29 @@ def check_ocr_box(image_source: Union[str, Image.Image], display_img = True, out
             text_threshold = 0.5
         else:
             text_threshold = easyocr_args['text_threshold']
-        result = paddle_ocr.ocr(image_np, cls=False)[0]
-        coord = [item[0] for item in result if item[1][1] > text_threshold]
-        text = [item[1][0] for item in result if item[1][1] > text_threshold]
+        result = paddle_ocr.ocr(image_np)[0]
+        if result is None:
+            coord = []
+            text = []
+        else:
+            # Handle new PaddleOCR format
+            if hasattr(result, 'json'):
+                json_data = result.json
+                if isinstance(json_data, dict):
+                    if 'rec_text' in json_data and 'dt_polys' in json_data and 'rec_scores' in json_data:
+                        coord = []
+                        text = []
+                        for i in range(len(json_data['rec_text'])):
+                            if json_data['rec_scores'][i] > text_threshold:
+                                coord.append(json_data['dt_polys'][i])
+                                text.append(json_data['rec_text'][i])
+                    else:
+                        coord = []
+                        text = []
+            else:
+                # Old format fallback
+                coord = [item[0] for item in result if item and len(item) > 1 and item[1][1] > text_threshold]
+                text = [item[1][0] for item in result if item and len(item) > 1 and item[1][1] > text_threshold]
     else:  # EasyOCR
         if easyocr_args is None:
             easyocr_args = {}
